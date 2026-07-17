@@ -83,6 +83,7 @@ class TianJiTlopConfig:
     max_rot_delta_rad: float = 0.20
     grasp_threshold: float = 0.8
     open_threshold: float = 0.2
+    finish_lift_delta_m: float = 0.10
     zero_right_arm: bool = True
     arms_only_ik: bool = True
     dummy_images: bool = False
@@ -478,6 +479,7 @@ class TianJiTlopHardware:
         self.controller = None
         self.ik_solver = None
         self.current_gripper_state = 0.0
+        self.grasp_start_height_m: float | None = None
         self.body_waist_q = [0.5, 0.0]
         self.locked_body_waist_q: list[float] | None = None
         self.tool_tf = np.eye(4)
@@ -598,6 +600,13 @@ class TianJiTlopHardware:
             raise ValueError(f"This inference entry point only supports action mode 1, got {action_mode}")
         return _mode1_observation_state(action_dim, self.current_gripper_state)
 
+    def initialize_gripper_open(self) -> None:
+        if self.cfg.execute:
+            self._bridge_request({"cmd": "set_gripper", "side": "L", "open": True})
+        self.current_gripper_state = 0.0
+        self.grasp_start_height_m = None
+        print(f"[Init] left gripper open (command sent={self.cfg.execute})", flush=True)
+
     def solve_left_target(self, target_left_tf: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         current_ql, current_qr = self.get_joint_state()
         if not self.cfg.arms_only_ik:
@@ -659,14 +668,24 @@ class TianJiTlopHardware:
 
         left_cmd, right_cmd, pin_error = self.solve_left_target(target_tf)
 
-        if gripper_value > self.cfg.grasp_threshold:
+        if gripper_value > self.cfg.grasp_threshold and self.current_gripper_state < 0.5:
+            if self.cfg.execute:
+                self.grasp_start_height_m = float(self.get_tcp_transform("L")[2, 3])
+            else:
+                self.grasp_start_height_m = float(target_tf[2, 3])
             self.current_gripper_state = 1.0
             if self.cfg.execute:
                 self._bridge_request({"cmd": "set_gripper", "side": "L", "open": False})
-        elif gripper_value < self.cfg.open_threshold:
+            print(
+                f"gripper closed at TCP z={self.grasp_start_height_m:.4f} m",
+                flush=True,
+            )
+        elif gripper_value < self.cfg.open_threshold and self.current_gripper_state > 0.5:
             self.current_gripper_state = 0.0
+            self.grasp_start_height_m = None
             if self.cfg.execute:
                 self._bridge_request({"cmd": "set_gripper", "side": "L", "open": True})
+            print("gripper opened", flush=True)
 
         print(
             "ik_left_deg=",
@@ -681,6 +700,23 @@ class TianJiTlopHardware:
         if not self.cfg.execute:
             return True
         self._bridge_request({"cmd": "step", "left_cmd": left_cmd.tolist(), "right_cmd": right_cmd.tolist()})
+        return True
+
+    def finish_condition_reached(self, planned_target_tf: np.ndarray) -> bool:
+        if self.current_gripper_state < 0.5 or self.grasp_start_height_m is None:
+            return False
+        if self.cfg.execute:
+            current_height_m = float(self.get_tcp_transform("L")[2, 3])
+        else:
+            current_height_m = float(planned_target_tf[2, 3])
+        lift_delta_m = current_height_m - self.grasp_start_height_m
+        if lift_delta_m < self.cfg.finish_lift_delta_m:
+            return False
+        print(
+            f"[Finish] gripper closed and TCP lifted {lift_delta_m:.4f} m "
+            f"(required {self.cfg.finish_lift_delta_m:.4f} m, current z={current_height_m:.4f} m)",
+            flush=True,
+        )
         return True
 
     def close(self) -> None:
@@ -836,6 +872,12 @@ def parse_args() -> TianJiTlopConfig:
     parser.add_argument("--execute-steps", type=int, default=TianJiTlopConfig.execute_steps)
     parser.add_argument("--max-xyz-delta-m", type=float, default=TianJiTlopConfig.max_xyz_delta_m)
     parser.add_argument("--max-rot-delta-rad", type=float, default=TianJiTlopConfig.max_rot_delta_rad)
+    parser.add_argument(
+        "--finish-lift-delta-m",
+        type=float,
+        default=TianJiTlopConfig.finish_lift_delta_m,
+        help="Stop after the closed gripper TCP rises this many meters above its grasp height.",
+    )
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--allow-right-arm", action="store_false", dest="zero_right_arm")
     parser.add_argument("--full-body-ik", action="store_false", dest="arms_only_ik")
@@ -912,6 +954,7 @@ def main() -> None:
     print(f"Image source: {cfg.image_source}, ROS_DOMAIN_ID={cfg.ros_domain_id}")
     print(f"TianJi bridge: {cfg.bridge_host}:{cfg.bridge_port}")
     print(f"Control Hz: {cfg.control_hz}, action Hz: {cfg.action_hz}, execute steps: {cfg.execute_steps}")
+    print(f"Finish condition: gripper closed and TCP lift >= {cfg.finish_lift_delta_m:.4f} m")
     print(f"Camera target size: {cfg.camera_width}x{cfg.camera_height}")
     print(f"Policy dry-run: {cfg.policy_dry_run}")
     print(f"Log full policy output: {cfg.log_full_policy_output}")
@@ -927,11 +970,14 @@ def main() -> None:
     cameras = CameraSet(cfg)
     if cfg.control_hz <= 0 or cfg.action_hz <= 0:
         raise ValueError("--control-hz and --action-hz must be greater than 0")
+    if cfg.finish_lift_delta_m <= 0:
+        raise ValueError("--finish-lift-delta-m must be greater than 0")
     period = 1.0 / cfg.control_hz
     action_period = 1.0 / cfg.action_hz
 
     try:
         robot.connect()
+        robot.initialize_gripper_open()
         cameras.flush()
         start_transform = robot.get_tcp_transform("L")
         start_pose = _transform_to_rpy_pose(start_transform)
@@ -939,6 +985,7 @@ def main() -> None:
 
         print(np.round(robot.get_ik_state("link_head"), 5))
 
+        task_finished = False
         for step in range(cfg.max_steps):
             loop_start = time.monotonic()
             obs = build_observation(robot, cameras, action_dim, cfg.action_mode, cfg.prompt)
@@ -991,19 +1038,17 @@ def main() -> None:
                     max_rot_delta_rad=cfg.max_rot_delta_rad,
                 )
                 planned_tf = np.array(target_tf, copy=True)
-                if gripper_value > cfg.grasp_threshold:
-                    robot.current_gripper_state = 1.0
-                    if cfg.execute:
-                        robot._bridge_request({"cmd": "set_gripper", "side": "L", "open": False})
-                    print(f"grasp triggered at chunk index {idx}")
-                    break
                 if not robot.execute_target_transform(target_tf, gripper_value):
+                    break
+                if robot.finish_condition_reached(target_tf):
+                    task_finished = True
                     break
                 next_action_time += action_period
 
+            if task_finished:
+                break
             elapsed = time.monotonic() - loop_start
             time.sleep(max(0.0, period - elapsed))
-            time.sleep(3)
     except KeyboardInterrupt:
         print("Stopped by user.")
     finally:
